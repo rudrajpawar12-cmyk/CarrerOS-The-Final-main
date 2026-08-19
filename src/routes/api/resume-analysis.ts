@@ -203,7 +203,7 @@ export const Route = createFileRoute("/api/resume-analysis")({
               data: null,
               error: {
                 code: "PARSE_FAILED" as ResumeAnalysisErrorCode,
-                message: "Invalid request body",
+                message: "Invalid request body format",
                 retryable: false,
               },
             } satisfies ResumeAnalysisResponse,
@@ -211,7 +211,8 @@ export const Route = createFileRoute("/api/resume-analysis")({
           );
         }
 
-        if (!body.resumeId || body.resumeId.trim().length === 0) {
+        const resumeId = body.resumeId?.trim();
+        if (!resumeId) {
           return Response.json(
             {
               success: false,
@@ -226,23 +227,109 @@ export const Route = createFileRoute("/api/resume-analysis")({
           );
         }
 
-        let resumeAnalysisService: ReturnType<typeof createResumeAnalysisService>;
-        let userId: string;
+        console.log("[ResumeAnalysis API] Received analysis POST request for resumeId:", resumeId);
+
+        // Step 1: Authenticated user
+        let authedCtx: { supabase: SupabaseClient<Database>; userId: string };
         try {
-          ({ service: resumeAnalysisService, userId } = await serviceForRequest(request));
+          authedCtx = await authenticateRequest(request);
+          console.log("[ResumeAnalysis API] Step 1: User authenticated.", { userId: authedCtx.userId });
         } catch (error) {
+          console.warn("[ResumeAnalysis API] Auth verification failed:", error instanceof Error ? error.message : error);
           return authErrorResponse(error);
         }
 
+        const { supabase, userId } = authedCtx;
+
+        // Step 2: Fetch resume from Supabase & verify resume belongs to user
+        try {
+          const { data: resumeRow, error: resumeQueryErr } = await supabase
+            .from("resumes")
+            .select("id, user_id, storage_path, mime_type, file_name")
+            .eq("id", resumeId)
+            .maybeSingle();
+
+          console.log("[ResumeAnalysis API] Step 2: Resume record query result:", {
+            resumeId,
+            found: Boolean(resumeRow),
+            matchesUser: resumeRow ? resumeRow.user_id === userId : false,
+            error: resumeQueryErr?.message ?? null,
+          });
+
+          if (resumeQueryErr) {
+            console.error("[ResumeAnalysis API] Supabase query error:", resumeQueryErr.message);
+            return Response.json(
+              {
+                success: false,
+                data: null,
+                error: {
+                  code: "INTERNAL_ERROR" as ResumeAnalysisErrorCode,
+                  message: `Database query error: ${resumeQueryErr.message}`,
+                  retryable: true,
+                },
+              } satisfies ResumeAnalysisResponse,
+              { status: 500 },
+            );
+          }
+
+          if (!resumeRow) {
+            console.warn("[ResumeAnalysis API] Resume not found in database:", resumeId);
+            return Response.json(
+              {
+                success: false,
+                data: null,
+                error: {
+                  code: "PARSE_FAILED" as ResumeAnalysisErrorCode,
+                  message: `Resume not found with ID ${resumeId}.`,
+                  retryable: false,
+                },
+              } satisfies ResumeAnalysisResponse,
+              { status: 404 },
+            );
+          }
+
+          if (resumeRow.user_id !== userId) {
+            console.warn("[ResumeAnalysis API] Resume owner mismatch:", { resumeUserId: resumeRow.user_id, userId });
+            return Response.json(
+              {
+                success: false,
+                data: null,
+                error: {
+                  code: "AUTH_REQUIRED" as ResumeAnalysisErrorCode,
+                  message: "Resume does not belong to the authenticated user.",
+                  retryable: false,
+                },
+              } satisfies ResumeAnalysisResponse,
+              { status: 403 },
+            );
+          }
+        } catch (err) {
+          console.error("[ResumeAnalysis API] Resume verification exception:", err);
+          return Response.json(
+            {
+              success: false,
+              data: null,
+              error: {
+                code: "INTERNAL_ERROR" as ResumeAnalysisErrorCode,
+                message: `Resume verification failed: ${err instanceof Error ? err.message : String(err)}`,
+                retryable: true,
+              },
+            } satisfies ResumeAnalysisResponse,
+            { status: 500 },
+          );
+        }
+
+        // Step 3: GROQ_API_KEY environment variable
         const apiKey = process.env.GROQ_API_KEY;
         if (!apiKey) {
+          console.error("[ResumeAnalysis API] Step 3: GROQ_API_KEY environment variable is missing.");
           return Response.json(
             {
               success: false,
               data: null,
               error: {
                 code: "AI_UNAVAILABLE" as ResumeAnalysisErrorCode,
-                message: "AI is not configured",
+                message: "AI service is not configured. GROQ_API_KEY is missing.",
                 retryable: false,
               },
             } satisfies ResumeAnalysisResponse,
@@ -250,21 +337,31 @@ export const Route = createFileRoute("/api/resume-analysis")({
           );
         }
 
+        const resumeAnalysisService = createResumeAnalysisService(
+          new SupabaseResumeAnalysisRepository(supabase, userId),
+        );
+
+        let pendingAnalysisId: string | null = null;
+
         try {
           // Create a pending analysis record
           const pendingAnalysis = await resumeAnalysisService.createAnalysis({
-            resumeId: body.resumeId.trim(),
+            resumeId,
             status: "pending",
           });
+          pendingAnalysisId = pendingAnalysis.id;
+          console.log("[ResumeAnalysis API] Pending analysis record created:", pendingAnalysisId);
 
-          // Read the candidate's actual resume text out of storage. Falls back
-          // to their structured Supabase profile when the file cannot be
-          // decoded, so the model never analyses placeholder content.
+          // Read the candidate's actual resume text
           const { extractResumeText } = await import("@/lib/resume-text-extraction.server");
-          const extracted = await extractResumeText(body.resumeId.trim(), userId);
+          const extracted = await extractResumeText(resumeId, userId, supabase);
+          console.log("[ResumeAnalysis API] Resume text extraction summary:", {
+            source: extracted.source,
+            length: extracted.text.length,
+          });
 
           if (extracted.text.trim().length === 0) {
-            await resumeAnalysisService.failAnalysis(pendingAnalysis.id);
+            await resumeAnalysisService.failAnalysis(pendingAnalysis.id, "No text extracted from resume or candidate profile");
             return Response.json(
               {
                 success: false,
@@ -280,7 +377,7 @@ export const Route = createFileRoute("/api/resume-analysis")({
             );
           }
 
-          // Build the AI prompt context from the real resume content.
+          // Build the AI prompt context
           const context: AiAnalysisPromptContext = {
             resumeText: extracted.text,
             targetRole: body.targetRole ?? null,
@@ -289,13 +386,16 @@ export const Route = createFileRoute("/api/resume-analysis")({
             userPreferences: null,
           };
 
+          // Step 4 & 5: Call Groq API & parse response
+          console.log("[ResumeAnalysis API] Step 4 & 5: Invoking Groq API for resume analysis...");
           const runId = getLovableAiGatewayRunId(request);
           const aiResult = await analyzeResumeViaGateway(context, {
             apiKey,
             runId,
           });
+          console.log("[ResumeAnalysis API] Step 5: Groq response parsed successfully. Overall score:", aiResult.overallScore);
 
-          // Complete the analysis with AI results
+          // Step 6: Complete the analysis in Supabase and return to frontend
           const completedAnalysis = await resumeAnalysisService.completeAnalysis(
             pendingAnalysis.id,
             {
@@ -311,6 +411,8 @@ export const Route = createFileRoute("/api/resume-analysis")({
               rawAnalysis: aiResult as unknown as Record<string, unknown>,
             },
           );
+
+          console.log("[ResumeAnalysis API] Step 6: Analysis flow completed successfully for ID:", completedAnalysis.id);
 
           return Response.json(
             {
@@ -366,7 +468,17 @@ export const Route = createFileRoute("/api/resume-analysis")({
             } satisfies ResumeAnalysisResponse,
           );
         } catch (error) {
-          // Handle AI gateway errors
+          console.error("[ResumeAnalysis API] Analysis execution error:", error);
+
+          if (pendingAnalysisId) {
+            try {
+              const failureMessage = error instanceof Error ? error.message : String(error);
+              await resumeAnalysisService.failAnalysis(pendingAnalysisId, failureMessage);
+            } catch (failErr) {
+              console.error("[ResumeAnalysis API] Failed to mark pending analysis as failed:", failErr);
+            }
+          }
+
           if (error instanceof ResumeAiGatewayError) {
             const statusMap: Record<string, number> = {
               RATE_LIMITED: 429,

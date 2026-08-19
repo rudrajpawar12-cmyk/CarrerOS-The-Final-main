@@ -29,4 +29,4 @@ export function getLovableAiGatewayRunId(_request: Request) {
   return undefined;
 }
 
-export const COPILOT_MODEL = "llama-3.3-70b-versatile";
+export const COPILOT_MODEL = "openai/gpt-oss-120b";

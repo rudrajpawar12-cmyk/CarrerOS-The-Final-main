@@ -52,25 +52,25 @@ export class ApiAuthError extends Error {
  * Supabase client. Throws {@link ApiAuthError} when the caller is anonymous.
  */
 export async function authenticateRequest(request: Request): Promise<AuthedRequestContext> {
-  const supabaseUrl = process.env["SUPABASE_URL"];
-  const publishableKey = process.env["SUPABASE_PUBLISHABLE_KEY"];
+  const supabaseUrl = process.env["SUPABASE_URL"] ?? process.env["VITE_SUPABASE_URL"];
+  const publishableKey = process.env["SUPABASE_PUBLISHABLE_KEY"] ?? process.env["VITE_SUPABASE_PUBLISHABLE_KEY"];
 
   if (!supabaseUrl || !publishableKey) {
-    throw new ApiAuthError("The backend is not configured.", 500);
+    throw new ApiAuthError("The backend is not configured. Missing Supabase URL or publishable key.", 500);
   }
 
   const authHeader = request.headers.get("authorization");
-  console.log("========== AUTH DEBUG ==========");
-console.log("URL:", request.url);
-console.log("Authorization Header:", authHeader);
+  console.log("[AuthDebug] URL:", request.url);
+  console.log("[AuthDebug] Authorization Header present:", Boolean(authHeader));
   if (!authHeader?.startsWith("Bearer ")) {
     throw new ApiAuthError("Sign in to use this feature.");
   }
 
   const token = authHeader.slice("Bearer ".length).trim();
-  console.log("Token Length:", token.length);
-console.log("JWT Parts:", token.split(".").length);
-  if (token.split(".").length !== 3) {
+  const jwtParts = token.split(".").length;
+  console.log("[AuthDebug] Token Length:", token.length);
+  console.log("[AuthDebug] JWT Parts:", jwtParts);
+  if (jwtParts !== 3) {
     throw new ApiAuthError("Sign in to use this feature.");
   }
 
@@ -83,10 +83,9 @@ console.log("JWT Parts:", token.split(".").length);
   });
 
   const { data, error } = await supabase.auth.getClaims(token);
-  console.log("Claims Data:", data);
-console.log("Claims Error:", error);
-console.log("===============================");
   const userId = data?.claims?.sub;
+  console.log("[AuthDebug] Sub (UserId):", userId ?? "null");
+  console.log("[AuthDebug] Claims Error:", error?.message ?? null);
   if (error || !userId) {
     throw new ApiAuthError("Your session has expired. Sign in again.");
   }

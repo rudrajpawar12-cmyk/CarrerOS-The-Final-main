@@ -180,25 +180,65 @@ function clampScore(value: unknown): number {
   return Math.max(0, Math.min(100, Math.round(num)));
 }
 
+function extractJsonObject(text: string): Record<string, unknown> {
+  const cleaned = text
+    .trim()
+    .replace(/^```(?:json)?/i, "")
+    .replace(/```\s*$/, "")
+    .trim();
+
+  const start = cleaned.indexOf("{");
+  if (start === -1) {
+    throw new Error("AI response does not contain valid JSON (missing '{')");
+  }
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < cleaned.length; i += 1) {
+    const char = cleaned[i];
+
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') inString = false;
+      continue;
+    }
+
+    if (char === '"') inString = true;
+    else if (char === "{") depth += 1;
+    else if (char === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        const jsonSubstring = cleaned.slice(start, i + 1);
+        try {
+          return JSON.parse(jsonSubstring) as Record<string, unknown>;
+        } catch (jsonErr) {
+          throw new Error(`Failed to parse AI JSON substring: ${jsonErr instanceof Error ? jsonErr.message : String(jsonErr)}`);
+        }
+      }
+    }
+  }
+
+  const end = cleaned.lastIndexOf("}");
+  if (end > start) {
+    try {
+      return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+    } catch {
+      // Fall through
+    }
+  }
+
+  throw new Error("AI response JSON object was truncated or incomplete.");
+}
+
 /**
  * Parses and validates the raw AI response text into a typed AiAnalysisRawResponse.
  * Applies defensive parsing to handle minor model output variations.
  */
 function parseAnalysisResponse(text: string): AiAnalysisRawResponse {
-  // Strip potential code fences or surrounding prose
-  const cleaned = text
-    .trim()
-    .replace(/^```(?:json)?/i, "")
-    .replace(/```$/, "")
-    .trim();
-
-  const start = cleaned.indexOf("{");
-  const end = cleaned.lastIndexOf("}");
-  if (start === -1 || end === -1) {
-    throw new Error("AI response does not contain valid JSON");
-  }
-
-  const raw = JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+  const raw = extractJsonObject(text);
 
   // Validate and normalize breakdown
   const rawBreakdown = Array.isArray(raw.breakdown) ? raw.breakdown : [];
@@ -331,11 +371,11 @@ export async function analyzeResumeViaGateway(
     runId?: string;
   },
 ): Promise<AiAnalysisRawResponse> {
-  const apiKey = options?.apiKey ?? process.env.LOVABLE_API_KEY;
+  const apiKey = options?.apiKey ?? process.env.GROQ_API_KEY ?? process.env.LOVABLE_API_KEY;
 
   if (!apiKey) {
     throw new ResumeAiGatewayError(
-      "AI is not configured. LOVABLE_API_KEY is missing.",
+      "AI is not configured. GROQ_API_KEY environment variable is missing.",
       "AI_UNAVAILABLE",
       false,
     );
@@ -349,14 +389,23 @@ export async function analyzeResumeViaGateway(
     );
   }
 
+  console.log("[ResumeAiGateway] Initiating Groq API resume analysis...", {
+    model: RESUME_ANALYSIS_MODEL,
+    hasApiKey: Boolean(apiKey),
+    resumeTextLength: context.resumeText.length,
+  });
+
   const gateway = createLovableAiGatewayProvider(apiKey, options?.runId);
+  const controller = new AbortController();
+  const timeoutMs = 60_000;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const result = await generateText({
       model: gateway(RESUME_ANALYSIS_MODEL),
       system: buildResumeAnalysisSystemPrompt(),
       prompt: buildResumeAnalysisUserPrompt(context),
-      
+      abortSignal: controller.signal,
     });
 
     if (!result.text || result.text.trim().length === 0) {
@@ -367,7 +416,10 @@ export async function analyzeResumeViaGateway(
       );
     }
 
-    return parseAnalysisResponse(result.text);
+    console.log("[ResumeAiGateway] Groq API returned text. Length:", result.text.length);
+    const parsed = parseAnalysisResponse(result.text);
+    console.log("[ResumeAiGateway] Parsed analysis successfully. Overall score:", parsed.overallScore);
+    return parsed;
   } catch (error) {
     // Re-throw our own errors
     if (error instanceof ResumeAiGatewayError) {
@@ -375,23 +427,24 @@ export async function analyzeResumeViaGateway(
     }
 
     const message = error instanceof Error ? error.message : "AI request failed";
+    console.error("[ResumeAiGateway] Request to Groq failed:", message);
 
     // Map HTTP status codes to domain error codes
-    if (message.includes("429")) {
+    if (message.includes("429") || /rate.?limit/i.test(message)) {
       throw new ResumeAiGatewayError(
         "AI rate limit exceeded. Please try again later.",
         "RATE_LIMITED",
         true,
       );
     }
-    if (message.includes("402")) {
+    if (message.includes("402") || /credit|quota/i.test(message)) {
       throw new ResumeAiGatewayError(
         "AI quota exceeded. Please check your plan.",
         "QUOTA_EXCEEDED",
         false,
       );
     }
-    if (message.includes("timeout") || message.includes("TIMEOUT")) {
+    if (message.includes("abort") || message.includes("timeout") || message.includes("TIMEOUT")) {
       throw new ResumeAiGatewayError(
         "AI request timed out. Please try again.",
         "TIMEOUT",
@@ -400,10 +453,12 @@ export async function analyzeResumeViaGateway(
     }
 
     throw new ResumeAiGatewayError(
-      message,
+      `Groq API error: ${message}`,
       "INTERNAL_ERROR",
       true,
     );
+  } finally {
+    clearTimeout(timer);
   }
 }
 

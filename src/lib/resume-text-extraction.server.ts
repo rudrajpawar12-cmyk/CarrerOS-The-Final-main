@@ -146,25 +146,52 @@ async function buildProfileText(
 export async function extractResumeText(
   resumeId: string,
   userId: string,
+  userClient?: any,
 ): Promise<ExtractionResult> {
-  const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-  const admin = supabaseAdmin as unknown as {
-    from: (table: string) => any;
-    storage: { from: (bucket: string) => { download: (path: string) => Promise<{ data: Blob | null }> } };
-  };
+  console.log("[ResumeTextExtraction] Extracting text for resumeId:", resumeId, "userId:", userId);
+
+  let admin: any = null;
+  try {
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    admin = supabaseAdmin;
+  } catch (err) {
+    console.warn("[ResumeTextExtraction] Supabase admin client not available:", err instanceof Error ? err.message : err);
+  }
+
+  const clientToUse = admin ?? userClient;
+  if (!clientToUse) {
+    console.error("[ResumeTextExtraction] No Supabase client available for extraction.");
+    return { text: "", source: "none" };
+  }
 
   let fileText = "";
-  const { data: resume } = await admin
-    .from("resumes")
-    .select("storage_path, mime_type, file_name")
-    .eq("id", resumeId)
-    .eq("user_id", userId)
-    .maybeSingle();
+  let resume: { storage_path?: string | null; mime_type?: string | null; file_name?: string | null } | null = null;
+
+  try {
+    const { data } = await clientToUse
+      .from("resumes")
+      .select("storage_path, mime_type, file_name")
+      .eq("id", resumeId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    resume = data;
+  } catch (err) {
+    console.warn("[ResumeTextExtraction] Failed to query resume row:", err instanceof Error ? err.message : err);
+  }
 
   const storagePath = resume?.storage_path as string | undefined;
   if (storagePath) {
     try {
-      const { data: blob } = await admin.storage.from(RESUME_BUCKET).download(storagePath);
+      let blob: Blob | null = null;
+      if (clientToUse.storage) {
+        const { data } = await clientToUse.storage.from(RESUME_BUCKET).download(storagePath);
+        blob = data;
+      }
+      if (!blob && admin && admin !== clientToUse && admin.storage) {
+        const { data } = await admin.storage.from(RESUME_BUCKET).download(storagePath);
+        blob = data;
+      }
+
       if (blob) {
         const bytes = new Uint8Array(await blob.arrayBuffer());
         const format = detectResumeFormat(
@@ -178,23 +205,33 @@ export async function extractResumeText(
           if (fallbackDecode.trim().length > fileText.trim().length) fileText = fallbackDecode;
         }
       }
-    } catch {
+    } catch (storageErr) {
+      console.warn("[ResumeTextExtraction] Storage download/parse failed:", storageErr instanceof Error ? storageErr.message : storageErr);
       fileText = "";
     }
   }
 
   const normalisedFile = normalise(fileText);
   if (normalisedFile.length >= MIN_USABLE_LENGTH) {
+    console.log("[ResumeTextExtraction] Successfully extracted text from file. Length:", normalisedFile.length);
     return { text: normalisedFile, source: "file" };
   }
 
-  const profileText = normalise(await buildProfileText(admin as never, userId));
+  let profileText = "";
+  try {
+    profileText = normalise(await buildProfileText(clientToUse, userId));
+  } catch (profileErr) {
+    console.warn("[ResumeTextExtraction] Failed to build profile text:", profileErr instanceof Error ? profileErr.message : profileErr);
+  }
+
   if (profileText.length > 0) {
+    console.log("[ResumeTextExtraction] Extracted text from candidate profile fallback. Length:", profileText.length);
     return {
       text: normalisedFile.length > 0 ? `${normalisedFile}\n\n${profileText}` : profileText,
       source: "profile",
     };
   }
 
+  console.warn("[ResumeTextExtraction] Text extraction yielded no usable text.");
   return { text: normalisedFile, source: normalisedFile.length > 0 ? "file" : "none" };
 }
